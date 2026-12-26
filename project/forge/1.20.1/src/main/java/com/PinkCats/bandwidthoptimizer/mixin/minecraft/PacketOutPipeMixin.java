@@ -5,7 +5,6 @@ import com.PinkCats.bandwidthoptimizer.channel.capture.ChannelCaptureHooks;
 import com.PinkCats.bandwidthoptimizer.channel.capture.RawReplayFrameCapture;
 import com.PinkCats.bandwidthoptimizer.channel.ChannelIdentity;
 import com.PinkCats.bandwidthoptimizer.channel.ChannelTransportHooks;
-import com.PinkCats.bandwidthoptimizer.chat.ChatEncryption;
 import com.PinkCats.bandwidthoptimizer.channel.ChannelTransportStateManager;
 import com.PinkCats.bandwidthoptimizer.channel.ChannelTransportStreamingEpochGate;
 import com.PinkCats.bandwidthoptimizer.channel.packet.ClientboundCommandTreeDeduplicator;
@@ -116,7 +115,6 @@ public abstract class PacketOutPipeMixin<T extends PacketListener> implements Pa
 
     @Inject(method = "encode*", at = @At("RETURN"))
     private void bandwidthoptimizer$captureAndMaybeWrap(ChannelHandlerContext context, Packet<T> packet, ByteBuf out, CallbackInfo ci) {
-        if (ChatEncryption.protectOutbound(context, this, packet, out, this.bandwidthoptimizer$writerIndexBefore)) return;
         if (com.PinkCats.bandwidthoptimizer.networkprobe.NetworkProbePackets.isProbe(packet)) return;
         if (ChannelTransportHooks.isInternalTransportCarrierPacket(packet)) {
             com.PinkCats.bandwidthoptimizer.channel.ChannelOutboundBurstWarning.recordWireFrame(context, this.flow, out.writerIndex() - this.bandwidthoptimizer$writerIndexBefore, true);
@@ -152,6 +150,11 @@ public abstract class PacketOutPipeMixin<T extends PacketListener> implements Pa
         if (commandTreeCandidate.dropped()) {
             return;
         }
+        com.PinkCats.bandwidthoptimizer.channel.packet.ClientboundBlockEntityDataDeduplicator.Candidate blockEntityCandidate =
+                com.PinkCats.bandwidthoptimizer.channel.packet.ClientboundBlockEntityDataDeduplicator.inspect(context, packet, this.flow, out, this.bandwidthoptimizer$writerIndexBefore);
+        if (blockEntityCandidate.dropped()) {
+            return;
+        }
         IdleGateBackgroundPacketGate.recordPassedPacket(context == null ? null : context.channel(), packet, this.flow, encodedByteLength);
         com.PinkCats.bandwidthoptimizer.channel.ChannelOutboundBurstWarning.recordLogicalPacket(context, this.flow, packet.getClass().getName() + " payloadChannel=" + com.PinkCats.bandwidthoptimizer.integration.minecraft.CustomPayloadPacketCompat.payloadChannel(packet), encodedByteLength);
         if (ChannelTransportStreamingEpochGate.deferIfClosed(
@@ -163,6 +166,7 @@ public abstract class PacketOutPipeMixin<T extends PacketListener> implements Pa
         )) {
             ClientboundCommandTreeDeduplicator.commit(commandTreeCandidate);
             com.PinkCats.bandwidthoptimizer.channel.packet.ClientboundTabListDeduplicator.commit(tabListCandidate);
+            com.PinkCats.bandwidthoptimizer.channel.packet.ClientboundBlockEntityDataDeduplicator.commit(blockEntityCandidate);
             return;
         }
         long returnHookStartNanos = System.nanoTime();
@@ -199,6 +203,7 @@ public abstract class PacketOutPipeMixin<T extends PacketListener> implements Pa
             com.PinkCats.bandwidthoptimizer.channel.ChannelOutboundBurstWarning.recordWireFrame(context, this.flow, out.writerIndex() - this.bandwidthoptimizer$writerIndexBefore, false);
             ClientboundCommandTreeDeduplicator.commit(commandTreeCandidate);
             com.PinkCats.bandwidthoptimizer.channel.packet.ClientboundTabListDeduplicator.commit(tabListCandidate);
+            com.PinkCats.bandwidthoptimizer.channel.packet.ClientboundBlockEntityDataDeduplicator.commit(blockEntityCandidate);
             HotpathCostProbe.end("transportWrap", stageStartNanos);
             long hookNanos = System.nanoTime() - returnHookStartNanos;
 

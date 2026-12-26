@@ -33,18 +33,171 @@ import com.PinkCats.bandwidthoptimizer.debug.DiagnosticToolRegistry;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.util.AttributeKey;
+import io.netty.util.concurrent.ScheduledFuture;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.PacketFlow;
 
 import java.io.IOException;
 import java.nio.channels.ClosedChannelException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class ChunkTransportControlFrameSender {
 
     private static final String BOUNDARY_BARRIER_PACKET_CLASS_NAME =
             "bandwidthoptimizer.chunk.transport.BoundaryBarrier";
+    private static final String ACK_BATCH_ENABLED_PROP = "bandwidthoptimizer.chunk.ackBatch.enabled";
+    private static final int ACK_BATCH_MAX_COUNT = 16;
+    private static final int ACK_BATCH_MAX_RAW_BYTES = 1200;
+    private static final long ACK_BATCH_WINDOW_MILLIS = 16L;
+    private static final AttributeKey<AckBatchState> ACK_BATCH_KEY =
+            AttributeKey.valueOf("bandwidthoptimizer.chunk.ackBatch.v1");
+    private static final AtomicLong ACK_BATCH_ENQUEUED = new AtomicLong();
+    private static final AtomicLong ACK_BATCH_FLUSHES = new AtomicLong();
+
+    private static final class AckBatchState {
+        final List<byte[]> envelopes = new ArrayList<>(ACK_BATCH_MAX_COUNT);
+        final List<ChunkHotspotFrame> frames = new ArrayList<>(ACK_BATCH_MAX_COUNT);
+        int rawBytes;
+        ScheduledFuture<?> flushTask;
+    }
+
+    public static boolean isAckBatchEnabled() {
+        String prop = System.getProperty(ACK_BATCH_ENABLED_PROP);
+        return prop == null || prop.isBlank() || Boolean.parseBoolean(prop.trim());
+    }
+
+    public static String ackBatchStatsSummary() {
+        return "enqueuedAcks=" + ACK_BATCH_ENQUEUED.get() + ", flushedBatches=" + ACK_BATCH_FLUSHES.get();
+    }
+
+    private static AckBatchState ackBatchState(Channel channel) {
+        if (channel == null || !channel.isOpen()) return null;
+        AckBatchState st = channel.attr(ACK_BATCH_KEY).get();
+        if (st == null) {
+            AckBatchState fresh = new AckBatchState();
+            AckBatchState old = channel.attr(ACK_BATCH_KEY).setIfAbsent(fresh);
+            st = old == null ? fresh : old;
+            if (old == null) {
+                channel.closeFuture().addListener(f -> {
+                    AckBatchState removed = channel.attr(ACK_BATCH_KEY).getAndSet(null);
+                    if (removed != null) {
+                        synchronized (removed) {
+                            if (removed.flushTask != null) {
+                                removed.flushTask.cancel(false);
+                                removed.flushTask = null;
+                            }
+                            removed.envelopes.clear();
+                            removed.frames.clear();
+                            removed.rawBytes = 0;
+                        }
+                    }
+                });
+            }
+        }
+        return st;
+    }
+
+    private static boolean enqueueCoalescedAck(Channel channel, ChunkHotspotFrame frame, boolean fatalOnFailure) {
+        AckBatchState st = ackBatchState(channel);
+        if (st == null) return false;
+        byte[] encodedEnvelope = ChunkTransportEnvelopeCodec.encodeEnvelope(
+                channel, new ChunkTransportEnvelope(frame, new byte[0])
+        );
+        boolean flushNow;
+        synchronized (st) {
+            st.envelopes.add(encodedEnvelope);
+            st.frames.add(frame);
+            st.rawBytes += encodedEnvelope.length;
+            ACK_BATCH_ENQUEUED.incrementAndGet();
+            flushNow = st.envelopes.size() >= ACK_BATCH_MAX_COUNT || st.rawBytes >= ACK_BATCH_MAX_RAW_BYTES;
+            if (!flushNow && st.flushTask == null && channel.eventLoop() != null) {
+                st.flushTask = channel.eventLoop().schedule(
+                        () -> flushPendingAcks(channel, fatalOnFailure),
+                        ACK_BATCH_WINDOW_MILLIS,
+                        TimeUnit.MILLISECONDS
+                );
+            }
+        }
+        if (flushNow) {
+            flushPendingAcks(channel, fatalOnFailure);
+        }
+        return true;
+    }
+
+    public static void flushPendingAcks(Channel channel, boolean fatalOnFailure) {
+        if (channel == null) return;
+        AckBatchState st = channel.attr(ACK_BATCH_KEY).get();
+        if (st == null) return;
+        List<byte[]> batchEnvelopes;
+        List<ChunkHotspotFrame> batchFrames;
+        synchronized (st) {
+            if (st.flushTask != null) {
+                st.flushTask.cancel(false);
+                st.flushTask = null;
+            }
+            if (st.envelopes.isEmpty()) return;
+            batchEnvelopes = new ArrayList<>(st.envelopes);
+            batchFrames = new ArrayList<>(st.frames);
+            st.envelopes.clear();
+            st.frames.clear();
+            st.rawBytes = 0;
+        }
+        if (isChannelClosing(channel) || !"PLAY".equalsIgnoreCase(readProtocolName(channel))) {
+            return;
+        }
+        ChannelHandlerContext encoderContext = channel.pipeline().context("encoder");
+        PacketFlow outboundPacketFlow = resolveOutboundPacketFlow(encoderContext);
+        if (outboundPacketFlow == null) return;
+        try {
+            ChannelTransportSession transportSession = ChannelTransportStateManager.getOrCreateSession(channel);
+            boolean independentFrame = transportSession.isOutboundStreamingEpochClosed();
+            ChannelTransportPacketCodec.WrappedTransportFrame wrappedFrame;
+            if (independentFrame) {
+                wrappedFrame = ChannelTransportPacketCodec.wrapIndependentBatchPackets(transportSession, batchEnvelopes);
+            } else if (batchEnvelopes.size() == 1) {
+                wrappedFrame = KineticChannel.processOutboundPacket(transportSession, batchEnvelopes.get(0));
+            } else {
+                wrappedFrame = ChannelTransportPacketCodec.wrapBatchPackets(transportSession, batchEnvelopes);
+            }
+            if (wrappedFrame == null) return;
+            ChannelTransportSession.StreamingEpochBoundary epochBoundary =
+                    independentFrame ? null : transportSession.outboundStreamingEpochBoundary();
+            if (epochBoundary != null) {
+                ChannelTransportStreamingEpochGate.closeForEpoch(
+                        channel, epochBoundary.epoch(), epochBoundary.lastSequence()
+                );
+            }
+            ChannelFuture writeFuture = ChannelTransportHooks.writeTransportCarrierPacketToPipeline(
+                    channel, outboundPacketFlow, wrappedFrame.transportFrameBytes()
+            );
+            if (writeFuture == null) return;
+            writeFuture.addListener(future -> {
+                if (!future.isSuccess()) {
+                    Throwable failure = future.cause() == null
+                            ? new IllegalStateException("Unknown batched ACK send failure")
+                            : future.cause();
+                    if (!shouldIgnoreControlFrameSendFailure(channel, failure) && fatalOnFailure) {
+                        failConnection(channel, "chunk-ack-batch-send", failure);
+                    }
+                }
+            });
+            ACK_BATCH_FLUSHES.incrementAndGet();
+            ChannelTransportTelemetry.recordOutboundWrap(readProtocolName(channel), wrappedFrame);
+            for (int i = 0; i < batchFrames.size(); i++) {
+                ChunkHotspotStats.recordOutboundFrame(batchFrames.get(i), 0, batchEnvelopes.get(i).length);
+            }
+            ChunkHotspotVerifyHooks.flushCurrentReport();
+        } catch (Throwable throwable) {
+            if (!shouldIgnoreControlFrameSendFailure(channel, throwable) && fatalOnFailure) {
+                failConnection(channel, "chunk-ack-batch-send", throwable);
+            }
+        }
+    }
 
     // Chunk use or not control
     private ChunkTransportControlFrameSender() {}
@@ -585,6 +738,14 @@ public final class ChunkTransportControlFrameSender {
                 () -> sendEnvelopeFrame(channel, frame, safePayloadBytes, logicalPacketBytes, fatalOnFailure)
         )) {
             return true;
+        }
+
+        // Ordered ACK batch coalescing: batch ACK frames, flush immediately before any non-ACK control frame.
+        if (isAckBatchEnabled()) {
+            if (frame.operation() == ChunkHotspotFrameOp.ACK && safePayloadBytes.length == 0) {
+                return enqueueCoalescedAck(channel, frame, fatalOnFailure);
+            }
+            flushPendingAcks(channel, fatalOnFailure);
         }
 
         try {

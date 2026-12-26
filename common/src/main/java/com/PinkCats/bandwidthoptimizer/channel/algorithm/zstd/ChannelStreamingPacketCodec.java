@@ -63,11 +63,66 @@ final class ChannelStreamingPacketCodec {
         }
     }
 
-    static VarIntRead tryReadVarInt(byte[] data) {
+    static int writeFramedPacketHeader(byte[] target, int packetLength) {
+        framedPacketLength(packetLength); // preserve exact overflow checks
+        int batchLength = 1 + varIntSize(packetLength) + packetLength;
+        int offset = writeVarInt(target, 0, batchLength);
+        target[offset++] = SINGLE_PACKET_COUNT;
+        return writeVarInt(target, offset, packetLength);
+    }
+
+    static byte[] decodeSinglePacketBatchSlice(byte[] buf, int start, int end) {
+        int pos = start;
+        int packetCount = readVarIntBounded(buf, pos, end);
+        pos = lastVarIntNextPos(buf, pos, end);
+        if (packetCount != SINGLE_PACKET_COUNT) {
+            throw new IllegalStateException("Expected exactly one packet in channel transport batch, got " + packetCount);
+        }
+        int packetLength = readVarIntBounded(buf, pos, end);
+        pos = lastVarIntNextPos(buf, pos, end);
+        int readable = end - pos;
+        if (packetLength < 0
+                || packetLength > MAX_DECODED_PACKET_BATCH_BYTES
+                || packetLength > readable) {
+            throw new IllegalStateException("Channel transport packet length out of range: " + packetLength);
+        }
+        if (packetLength < readable) {
+            throw new IllegalStateException("Channel transport batch left unexpected trailing bytes: " + (readable - packetLength));
+        }
+        byte[] packetBytes = new byte[packetLength];
+        System.arraycopy(buf, pos, packetBytes, 0, packetLength);
+        return packetBytes;
+    }
+
+    private static int readVarIntBounded(byte[] data, int pos, int end) {
+        int value = 0;
+        int shift = 0;
+        while (pos < end) {
+            int next = data[pos++] & 0xFF;
+            value |= (next & 0x7F) << shift;
+            if ((next & 0x80) == 0) {
+                return value;
+            }
+            shift += 7;
+            if (shift > 28) {
+                throw new IllegalArgumentException("VarInt too large in channel streaming packet batch");
+            }
+        }
+        throw new IndexOutOfBoundsException("Truncated VarInt in channel streaming packet batch");
+    }
+
+    private static int lastVarIntNextPos(byte[] data, int pos, int end) {
+        while (pos < end) {
+            if ((data[pos++] & 0x80) == 0) return pos;
+        }
+        throw new IndexOutOfBoundsException("Truncated VarInt in channel streaming packet batch");
+    }
+
+    static VarIntRead tryReadVarInt(byte[] data, int length) {
         int value = 0;
         int bitShift = 0;
         int index = 0;
-        while (index < data.length) {
+        while (index < length) {
             int nextByte = data[index++] & 0xFF;
             value |= (nextByte & 0x7F) << bitShift;
             if ((nextByte & 0x80) == 0) {
@@ -79,6 +134,10 @@ final class ChannelStreamingPacketCodec {
             }
         }
         return null;
+    }
+
+    static VarIntRead tryReadVarInt(byte[] data) {
+        return tryReadVarInt(data, data.length);
     }
 
     private static int varIntSize(int value) {
